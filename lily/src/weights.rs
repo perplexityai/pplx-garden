@@ -249,16 +249,30 @@ impl Loader<'_> {
                 "{name} dtype mismatch in fuse"
             );
             dtype = Some(d);
-            rows += meta.shape[..meta.shape.len() - 1].iter().product::<usize>();
+            rows = meta.shape[..meta.shape.len() - 1]
+                .iter()
+                .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+                .and_then(|n| rows.checked_add(n))
+                .with_context(|| format!("{name} shape {:?} overflows", meta.shape))?;
         }
         let dtype = dtype.ok_or_else(|| anyhow::anyhow!("empty fuse list"))?;
-        let buf = self.ctx.new_buffer(rows * k * dtype.size())?;
+        let total = rows
+            .checked_mul(k)
+            .and_then(|n| n.checked_mul(dtype.size()))
+            .context("fused tensor size overflows")?;
+        let buf = self.ctx.new_buffer(total)?;
         let mut offset = 0usize;
         for name in names {
             self.ckpt.read_with(name, |meta| {
                 let start = offset;
-                // SAFETY: freshly allocated shared buffer; [start,
-                // start+byte_len) is this tensor's disjoint row range.
+                // the header parser already checks this, but keep the unsafe slice sound on its own
+                ensure!(
+                    meta.byte_len() <= total - start,
+                    "{name} is {} bytes, only {} left in the fused buffer",
+                    meta.byte_len(),
+                    total - start
+                );
+                // safety: freshly allocated shared buffer of total bytes, and [start, start + byte_len) is checked above and is this tensor's own row range
                 Ok(unsafe {
                     core::slice::from_raw_parts_mut(
                         buf.contents().as_ptr().cast::<u8>().add(start),

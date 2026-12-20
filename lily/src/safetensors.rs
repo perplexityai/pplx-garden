@@ -173,10 +173,21 @@ fn parse_shard_header(path: &Path) -> Result<HashMap<String, TensorMeta>> {
     file.read_exact(&mut len_bytes)
         .with_context(|| format!("reading header length of {}", path.display()))?;
     let header_len = u64::from_le_bytes(len_bytes);
+    let file_len = file
+        .metadata()
+        .with_context(|| format!("reading metadata of {}", path.display()))?
+        .len();
+    // the header length comes from the file, so bound it before allocating
+    ensure!(
+        header_len <= file_len.saturating_sub(8),
+        "header length {header_len} exceeds the size of {}",
+        path.display()
+    );
     let mut header = vec![0u8; header_len as usize];
     file.read_exact(&mut header)
         .with_context(|| format!("reading header of {}", path.display()))?;
     let data_section = 8 + header_len;
+    let data_len = file_len - data_section;
 
     // `__metadata__` is an optional free-form object, not a tensor entry.
     let raw: BTreeMap<String, serde_json::Value> =
@@ -190,10 +201,31 @@ fn parse_shard_header(path: &Path) -> Result<HashMap<String, TensorMeta>> {
             .with_context(|| format!("parsing header entry for {name}"))?;
         let [start, end] = entry.data_offsets;
         ensure!(end >= start, "tensor {name} has reversed data offsets");
+        ensure!(
+            end <= data_len,
+            "tensor {name} data offsets [{start}, {end}) exceed the {data_len}-byte data section"
+        );
+        // loaders size buffers from the shape but copy end - start bytes, so the two must match
+        let dtype = SafetensorsDType::from_str(&entry.dtype);
+        if let Some(size) = dtype.size() {
+            let span = end - start;
+            let needs = entry
+                .shape
+                .iter()
+                .try_fold(size as u64, |acc, &dim| acc.checked_mul(dim as u64))
+                .with_context(|| {
+                    format!("tensor {name} shape {:?} overflows", entry.shape)
+                })?;
+            ensure!(
+                needs == span,
+                "tensor {name} shape {:?} of {dtype:?} needs {needs} bytes, data offsets span {span}",
+                entry.shape
+            );
+        }
         out.insert(
             name,
             TensorMeta {
-                dtype: SafetensorsDType::from_str(&entry.dtype),
+                dtype,
                 shape: entry.shape,
                 shard: path.to_path_buf(),
                 start: data_section + start,
